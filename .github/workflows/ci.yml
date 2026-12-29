@@ -1,11 +1,15 @@
-name: CI
+name: CI & Deploy Verification
+
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
+    name: Format, Clippy & Integration Tests
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -31,5 +35,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: docker build .
+      - run: cargo test -- --nocapture
+
+  docker-smoke:
+    name: Production Image Smoke Test
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot local stack and run end-to-end API walkthrough
+        run: |
+          trap 'docker compose down -v' EXIT
+          docker compose up -d --build --wait
+          python3 examples/api_walkthrough.py

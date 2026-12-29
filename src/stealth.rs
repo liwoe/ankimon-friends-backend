@@ -37,6 +37,10 @@ impl PowStore {
         let ttl = Duration::from_secs((CHALLENGE_TTL_SECS + 30) as u64);
         let mut map = self.spent.lock().unwrap_or_else(|e| e.into_inner());
 
+        if map.contains_key(salt) {
+            return false;
+        }
+
         if map.len() >= self.max_entries {
             map.retain(|_, seen| now.duration_since(*seen) < ttl);
             if map.len() >= self.max_entries {
@@ -44,9 +48,6 @@ impl PowStore {
             }
         }
 
-        if map.contains_key(salt) {
-            return false;
-        }
         map.insert(salt.to_string(), now);
         true
     }

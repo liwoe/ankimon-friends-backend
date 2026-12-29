@@ -19,9 +19,12 @@ use crate::{
     auth::{generate_raw_token, hash_token, AuthUser},
     error::AppError,
     logic::{
-        canonical_pair, generate_invite_code, generate_tag_code, next_streak,
-        validate_display_name, validate_invite_code, DAILY_GIFT_SEND_CAP, GIFT_STREAK_WINDOW_HOURS,
-        HYPER_FRIEND_DAYS, MAX_ACTIVE_INVITES, MAX_FRIENDS,
+        advance_flame_days, advance_friendship_days, canonical_pair, effective_flame_days,
+        friendship_tier, generate_invite_code, generate_tag_code, hyper_friend_reward_payload,
+        lucky_friend_reward_payload, roll_daily_gift_reward, should_trigger_lucky,
+        validate_buddy_pokemon, validate_display_name, validate_invite_code,
+        validate_trainer_sprite, BuddyPokemon, DAILY_GIFT_SEND_CAP, HYPER_FRIEND_DAYS,
+        MAX_ACTIVE_INVITES, MAX_FRIENDS,
     },
     stealth, AppState,
 };
@@ -129,13 +132,161 @@ pub async fn register(
     Err(AppError::Conflict("could not allocate unique tag_code"))
 }
 
+#[derive(Deserialize)]
+pub struct UpdateProfileReq {
+    pub display_name: Option<String>,
+    pub trainer_sprite: Option<String>,
+    pub buddy_pokemon: Option<BuddyPokemon>,
+}
+
+#[derive(Serialize)]
+pub struct ProfileRes {
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub tag_code: String,
+    pub trainer_sprite: Option<String>,
+    pub buddy_pokemon: Option<Value>,
+}
+
+/// Rate-limited trainer profile update (rename, trainer sprite, buddy Pokemon).
+/// Accounts are tied to the player's Ankimon save and cannot be deleted via this endpoint.
+pub async fn update_profile(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<UpdateProfileReq>,
+) -> Result<Json<ProfileRes>, AppError> {
+    if !state.profile_rate_limiter.check(&auth.user_id.to_string()) {
+        return Err(AppError::TooManyRequests);
+    }
+
+    if req.display_name.is_none() && req.trainer_sprite.is_none() && req.buddy_pokemon.is_none() {
+        return Err(AppError::BadRequest(
+            "at least one profile field must be provided",
+        ));
+    }
+
+    let validated_name = match req.display_name {
+        Some(raw) => Some(validate_display_name(&raw).map_err(AppError::BadRequest)?),
+        None => None,
+    };
+    let validated_sprite = match req.trainer_sprite {
+        Some(raw) => Some(validate_trainer_sprite(&raw).map_err(AppError::BadRequest)?),
+        None => None,
+    };
+    let validated_buddy = match req.buddy_pokemon {
+        Some(buddy) => Some(
+            serde_json::to_value(validate_buddy_pokemon(buddy).map_err(AppError::BadRequest)?)
+                .map_err(|_| AppError::BadRequest("invalid buddy_pokemon"))?,
+        ),
+        None => None,
+    };
+
+    let mut tx = state.db.begin().await?;
+
+    // Collect friend IDs so we lock all affected users in canonical order and bust their ETags
+    let friend_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT CASE WHEN user_a_id = $1 THEN user_b_id ELSE user_a_id END
+         FROM friendships
+         WHERE user_a_id = $1 OR user_b_id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut all_ids = friend_ids;
+    all_ids.push(auth.user_id);
+    lock_users_sorted(&mut tx, &all_ids).await?;
+
+    let cur = sqlx::query(
+        "SELECT display_name, tag_code, trainer_sprite, buddy_pokemon
+         FROM social_users
+         WHERE user_id = $1",
+    )
+    .bind(auth.user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let cur_name: String = cur.get("display_name");
+    let mut next_tag: String = cur.get("tag_code");
+    let next_name = validated_name.unwrap_or(cur_name);
+    let next_sprite = validated_sprite.or_else(|| cur.get("trainer_sprite"));
+    let next_buddy = validated_buddy.or_else(|| cur.get("buddy_pokemon"));
+
+    // Use a SAVEPOINT around display_name/tag_code updates so a rare unique collision
+    // can safely retry with a freshly generated tag_code without aborting the transaction.
+    let mut updated = false;
+    for attempt in 0..6 {
+        if attempt > 0 {
+            next_tag = generate_tag_code();
+        }
+        sqlx::query("SAVEPOINT sp_profile_update")
+            .execute(&mut *tx)
+            .await?;
+        let res = sqlx::query(
+            "UPDATE social_users
+             SET display_name = $1,
+                 tag_code = $2,
+                 trainer_sprite = $3,
+                 buddy_pokemon = $4
+             WHERE user_id = $5",
+        )
+        .bind(&next_name)
+        .bind(&next_tag)
+        .bind(&next_sprite)
+        .bind(&next_buddy)
+        .bind(auth.user_id)
+        .execute(&mut *tx)
+        .await;
+
+        match res {
+            Ok(_) => {
+                sqlx::query("RELEASE SAVEPOINT sp_profile_update")
+                    .execute(&mut *tx)
+                    .await?;
+                updated = true;
+                break;
+            }
+            Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+                sqlx::query("ROLLBACK TO SAVEPOINT sp_profile_update")
+                    .execute(&mut *tx)
+                    .await?;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    if !updated {
+        return Err(AppError::Conflict("could not allocate unique tag_code"));
+    }
+
+    bump_state_versions(&mut tx, &all_ids, Some(auth.user_id)).await?;
+    tx.commit().await?;
+
+    Ok(Json(ProfileRes {
+        user_id: auth.user_id,
+        display_name: next_name,
+        tag_code: next_tag,
+        trainer_sprite: next_sprite,
+        buddy_pokemon: next_buddy,
+    }))
+}
+
 #[derive(Serialize)]
 pub struct FriendSummary {
     pub user_id: Uuid,
     pub display_name: String,
     pub tag_code: String,
+    pub trainer_sprite: Option<String>,
+    pub buddy_pokemon: Option<Value>,
     pub streak_days: i32,
+    pub friendship_days: i32,
+    pub friendship_tier: &'static str,
+    pub flame_days: i32,
+    pub flame_at_risk: bool,
     pub is_hyper_friend: bool,
+    pub is_lucky_friend: bool,
+    pub gift_sent_today: bool,
 }
 
 #[derive(Serialize)]
@@ -144,7 +295,6 @@ pub struct PendingGift {
     pub sender_id: Uuid,
     pub utc_day: NaiveDate,
     pub created_at: DateTime<Utc>,
-    pub streak_expires_at: DateTime<Utc>,
 }
 
 #[derive(Serialize)]
@@ -152,12 +302,15 @@ pub struct SocialStateRes {
     pub user_id: Uuid,
     pub display_name: String,
     pub tag_code: String,
+    pub trainer_sprite: Option<String>,
+    pub buddy_pokemon: Option<Value>,
     pub state_version: i64,
     pub gifts_sent_today: i64,
     pub daily_gift_send_cap: i64,
     pub friends: Vec<FriendSummary>,
     pub unclaimed_gifts: Vec<PendingGift>,
     pub unclaimed_hyper_rewards: i64,
+    pub unclaimed_lucky_rewards: i64,
 }
 
 pub async fn get_social_state(
@@ -165,19 +318,20 @@ pub async fn get_social_state(
     auth: AuthUser,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let now = Utc::now();
-    let today = now.date_naive();
-    let cutoff = now - Duration::hours(GIFT_STREAK_WINDOW_HOURS);
+    let today = Utc::now().date_naive();
 
     let user_row = sqlx::query(
-        "SELECT display_name, tag_code, state_version FROM social_users WHERE user_id = $1",
+        "SELECT display_name, tag_code, trainer_sprite, buddy_pokemon, state_version
+         FROM social_users
+         WHERE user_id = $1",
     )
     .bind(auth.user_id)
     .fetch_one(&state.db)
     .await?;
 
     let state_version: i64 = user_row.get("state_version");
-    // Include UTC date so cached clients refresh automatically when daily send quota resets at midnight
+    // Include UTC date so cached clients refresh automatically when daily send quota
+    // and daily flame status roll over at UTC midnight.
     let etag_str = format!("\"v{state_version}-{today}\"");
 
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
@@ -197,55 +351,57 @@ pub async fn get_social_state(
     .fetch_one(&state.db)
     .await?;
 
-    // Compute live effective streak (immediately reflects >24h unreciprocated gift expiry)
     let friend_rows = sqlx::query(
         "SELECT u.user_id,
                 u.display_name,
                 u.tag_code,
-                CASE
-                    WHEN f.streak_days = 0 THEN 0
-                    WHEN EXISTS (
-                        SELECT 1 FROM daily_gifts dg
-                        WHERE ((dg.sender_id = f.user_a_id AND dg.recipient_id = f.user_b_id)
-                            OR (dg.sender_id = f.user_b_id AND dg.recipient_id = f.user_a_id))
-                          AND dg.claimed_at IS NULL
-                          AND dg.reciprocated_at IS NULL
-                          AND dg.streak_broken_processed = FALSE
-                          AND dg.created_at < $2
-                    ) THEN 0
-                    WHEN f.last_exchange_utc_day IS NULL THEN 0
-                    WHEN f.last_exchange_utc_day < ($3::date - 2) THEN 0
-                    WHEN f.last_exchange_utc_day = ($3::date - 2)
-                     AND NOT EXISTS (
-                        SELECT 1 FROM daily_gifts dg
-                        WHERE ((dg.sender_id = f.user_a_id AND dg.recipient_id = f.user_b_id)
-                            OR (dg.sender_id = f.user_b_id AND dg.recipient_id = f.user_a_id))
-                          AND dg.utc_day = ($3::date - 1)
-                          AND dg.created_at >= $2
-                    ) THEN 0
-                    ELSE f.streak_days
-                END AS streak_days,
-                (f.hyper_unlocked_at IS NOT NULL) AS is_hyper
+                u.trainer_sprite,
+                u.buddy_pokemon,
+                f.streak_days AS friendship_days,
+                f.flame_days,
+                f.last_exchange_utc_day,
+                (f.hyper_unlocked_at IS NOT NULL) AS is_hyper,
+                (f.lucky_unlocked_at IS NOT NULL) AS is_lucky,
+                EXISTS (
+                    SELECT 1 FROM daily_gifts dg
+                    WHERE dg.sender_id = $1
+                      AND dg.recipient_id = u.user_id
+                      AND dg.utc_day = $2
+                ) AS gift_sent_today
          FROM friendships f
          JOIN social_users u
            ON u.user_id = CASE WHEN f.user_a_id = $1 THEN f.user_b_id ELSE f.user_a_id END
          WHERE f.user_a_id = $1 OR f.user_b_id = $1
-         ORDER BY streak_days DESC, u.display_name ASC",
+         ORDER BY f.streak_days DESC, u.display_name ASC",
     )
     .bind(auth.user_id)
-    .bind(cutoff)
     .bind(today)
     .fetch_all(&state.db)
     .await?;
 
     let friends = friend_rows
         .into_iter()
-        .map(|r| FriendSummary {
-            user_id: r.get("user_id"),
-            display_name: r.get("display_name"),
-            tag_code: r.get("tag_code"),
-            streak_days: r.get("streak_days"),
-            is_hyper_friend: r.get("is_hyper"),
+        .map(|r| {
+            let days: i32 = r.get("friendship_days");
+            let stored_flames: i32 = r.get("flame_days");
+            let last_exchange: Option<NaiveDate> = r.get("last_exchange_utc_day");
+            let (flame_days, flame_at_risk) =
+                effective_flame_days(stored_flames, last_exchange, today);
+            FriendSummary {
+                user_id: r.get("user_id"),
+                display_name: r.get("display_name"),
+                tag_code: r.get("tag_code"),
+                trainer_sprite: r.get("trainer_sprite"),
+                buddy_pokemon: r.get("buddy_pokemon"),
+                streak_days: days,
+                friendship_days: days,
+                friendship_tier: friendship_tier(days),
+                flame_days,
+                flame_at_risk,
+                is_hyper_friend: r.get("is_hyper"),
+                is_lucky_friend: r.get("is_lucky"),
+                gift_sent_today: r.get("gift_sent_today"),
+            }
         })
         .collect();
 
@@ -261,15 +417,11 @@ pub async fn get_social_state(
 
     let unclaimed_gifts = gift_rows
         .into_iter()
-        .map(|r| {
-            let created_at: DateTime<Utc> = r.get("created_at");
-            PendingGift {
-                gift_id: r.get("gift_id"),
-                sender_id: r.get("sender_id"),
-                utc_day: r.get("utc_day"),
-                created_at,
-                streak_expires_at: created_at + Duration::hours(GIFT_STREAK_WINDOW_HOURS),
-            }
+        .map(|r| PendingGift {
+            gift_id: r.get("gift_id"),
+            sender_id: r.get("sender_id"),
+            utc_day: r.get("utc_day"),
+            created_at: r.get("created_at"),
         })
         .collect();
 
@@ -281,16 +433,27 @@ pub async fn get_social_state(
     .fetch_one(&state.db)
     .await?;
 
+    let unclaimed_lucky_rewards: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM lucky_friend_rewards
+         WHERE recipient_id = $1 AND claimed_at IS NULL",
+    )
+    .bind(auth.user_id)
+    .fetch_one(&state.db)
+    .await?;
+
     let body = SocialStateRes {
         user_id: auth.user_id,
         display_name: user_row.get("display_name"),
         tag_code: user_row.get("tag_code"),
+        trainer_sprite: user_row.get("trainer_sprite"),
+        buddy_pokemon: user_row.get("buddy_pokemon"),
         state_version,
         gifts_sent_today,
         daily_gift_send_cap: DAILY_GIFT_SEND_CAP,
         friends,
         unclaimed_gifts,
         unclaimed_hyper_rewards,
+        unclaimed_lucky_rewards,
     };
 
     let mut resp = (StatusCode::OK, Json(body)).into_response();
@@ -363,10 +526,27 @@ pub async fn redeem_invite(
     Json(req): Json<RedeemInviteReq>,
 ) -> Result<StatusCode, AppError> {
     let code = validate_invite_code(&req.invite_code).map_err(AppError::BadRequest)?;
+
+    // Read creator_id without locking first so we ALWAYS acquire social_users locks
+    // in canonical ascending UUID order BEFORE locking friend_invites (deadlock-free).
+    let creator_id: Uuid =
+        sqlx::query_scalar("SELECT creator_id FROM friend_invites WHERE invite_code = $1")
+            .bind(&code)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or(AppError::NotFound("invite not found"))?;
+
+    if creator_id == auth.user_id {
+        return Err(AppError::BadRequest("cannot redeem own invite"));
+    }
+
     let mut tx = state.db.begin().await?;
 
+    let (a, b) = canonical_pair(creator_id, auth.user_id);
+    lock_users_sorted(&mut tx, &[a, b]).await?;
+
     let inv = sqlx::query(
-        "SELECT creator_id, expires_at, redeemed_by_id
+        "SELECT expires_at, redeemed_by_id
          FROM friend_invites
          WHERE invite_code = $1
          FOR UPDATE",
@@ -376,7 +556,6 @@ pub async fn redeem_invite(
     .await?
     .ok_or(AppError::NotFound("invite not found"))?;
 
-    let creator_id: Uuid = inv.get("creator_id");
     let expires_at: DateTime<Utc> = inv.get("expires_at");
     let redeemed_by: Option<Uuid> = inv.get("redeemed_by_id");
 
@@ -386,13 +565,20 @@ pub async fn redeem_invite(
     if expires_at < Utc::now() {
         return Err(AppError::BadRequest("invite expired"));
     }
-    if creator_id == auth.user_id {
-        return Err(AppError::BadRequest("cannot redeem own invite"));
-    }
 
-    // Lock both users in canonical ascending order to prevent deadlocks and MAX_FRIENDS races
-    let (a, b) = canonical_pair(creator_id, auth.user_id);
-    lock_users_sorted(&mut tx, &[a, b]).await?;
+    // Track existing friendships before checking limits so we never consume an invite
+    // when two users are already friends.
+    let already_friends: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM friendships WHERE user_a_id = $1 AND user_b_id = $2)",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if already_friends {
+        return Err(AppError::Conflict("already friends"));
+    }
 
     for uid in [a, b] {
         let count: i64 = sqlx::query_scalar(
@@ -406,19 +592,14 @@ pub async fn redeem_invite(
         }
     }
 
-    let inserted = sqlx::query(
+    sqlx::query(
         "INSERT INTO friendships (user_a_id, user_b_id)
-         VALUES ($1, $2)
-         ON CONFLICT DO NOTHING",
+         VALUES ($1, $2)",
     )
     .bind(a)
     .bind(b)
     .execute(&mut *tx)
     .await?;
-
-    if inserted.rows_affected() == 0 {
-        return Err(AppError::Conflict("already friends"));
-    }
 
     sqlx::query(
         "UPDATE friend_invites
@@ -450,6 +631,8 @@ pub async fn remove_friend(
 
     lock_users_sorted(&mut tx, &[a, b]).await?;
 
+    // Unfriending removes the friendship row (cascade-deleting friendship-scoped Hyper/Lucky
+    // rewards), while already-sent daily_gifts survive because they reference social_users.
     let deleted = sqlx::query("DELETE FROM friendships WHERE user_a_id = $1 AND user_b_id = $2")
         .bind(a)
         .bind(b)
@@ -476,7 +659,11 @@ pub struct SendGiftRes {
     pub gifts_sent_today: i64,
     pub daily_gift_send_cap: i64,
     pub streak_days: i32,
+    pub friendship_days: i32,
+    pub friendship_tier: &'static str,
+    pub flame_days: i32,
     pub hyper_unlocked: bool,
+    pub lucky_unlocked: bool,
 }
 
 pub async fn send_gift(
@@ -490,7 +677,6 @@ pub async fn send_gift(
 
     let now = Utc::now();
     let today = now.date_naive();
-    let cutoff = now - Duration::hours(GIFT_STREAK_WINDOW_HOURS);
     let (a, b) = canonical_pair(auth.user_id, req.recipient_id);
 
     let mut tx = state.db.begin().await?;
@@ -499,7 +685,7 @@ pub async fn send_gift(
     lock_users_sorted(&mut tx, &[a, b]).await?;
 
     let f_row = sqlx::query(
-        "SELECT streak_days, last_exchange_utc_day, hyper_unlocked_at
+        "SELECT streak_days, flame_days, last_exchange_utc_day, hyper_unlocked_at, lucky_unlocked_at
          FROM friendships
          WHERE user_a_id = $1 AND user_b_id = $2
          FOR UPDATE",
@@ -523,27 +709,15 @@ pub async fn send_gift(
         return Err(AppError::Conflict("daily gift send limit reached"));
     }
 
-    let mut cur_streak: i32 = f_row.get("streak_days");
-    let mut last_day: Option<NaiveDate> = f_row.get("last_exchange_utc_day");
+    let mut cur_days: i32 = f_row.get("streak_days");
+    let stored_flames: i32 = f_row.get("flame_days");
+    let last_day: Option<NaiveDate> = f_row.get("last_exchange_utc_day");
     let already_hyper: Option<DateTime<Utc>> = f_row.get("hyper_unlocked_at");
+    let already_lucky: Option<DateTime<Utc>> = f_row.get("lucky_unlocked_at");
+    let (mut cur_flames, _) = effective_flame_days(stored_flames, last_day, today);
 
-    // Apply penalty for any previously expired (>24h) unreciprocated gift between this pair
-    if mark_expired_unreciprocated_gifts(&mut tx, a, b, cutoff, None).await? {
-        cur_streak = 0;
-        last_day = None;
-        sqlx::query(
-            "UPDATE friendships
-             SET streak_days = 0, last_exchange_utc_day = NULL
-             WHERE user_a_id = $1 AND user_b_id = $2",
-        )
-        .bind(a)
-        .bind(b)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    // Rewards are decided client-side for now; keep empty JSONB stub for future server RNG
-    let reward_stub = json!({});
+    // Server-side weighted item / Pokédollar reward roll based on cumulative friendship tier
+    let reward_payload = roll_daily_gift_reward(cur_days);
 
     let res = sqlx::query(
         "INSERT INTO daily_gifts (gift_id, sender_id, recipient_id, utc_day, reward_payload, created_at)
@@ -553,7 +727,7 @@ pub async fn send_gift(
     .bind(auth.user_id)
     .bind(req.recipient_id)
     .bind(today)
-    .bind(&reward_stub)
+    .bind(&reward_payload)
     .bind(now)
     .execute(&mut *tx)
     .await;
@@ -566,51 +740,63 @@ pub async fn send_gift(
         Err(e) => return Err(e.into()),
     }
 
-    // Check if the recipient sent a gift to us within the last 24h (reciprocation preserves/advances streak)
-    let reciprocated_days: Vec<NaiveDate> = sqlx::query_scalar(
+    // Reciprocation only applies to UNCLAIMED, unreciprocated gifts from the recipient
+    // (prevents an already-claimed gift from yesterday from awarding a free friendship day).
+    let reciprocated_ids: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE daily_gifts
          SET reciprocated_at = $1
          WHERE sender_id = $2
            AND recipient_id = $3
+           AND claimed_at IS NULL
            AND reciprocated_at IS NULL
-           AND streak_broken_processed = FALSE
-           AND created_at >= $4
-         RETURNING utc_day",
+         RETURNING gift_id",
     )
     .bind(now)
     .bind(req.recipient_id)
     .bind(auth.user_id)
-    .bind(cutoff)
     .fetch_all(&mut *tx)
     .await?;
 
-    let mut unlock_now = false;
-    if let Some(&earliest_day) = reciprocated_days.iter().min() {
-        let new_streak = next_streak(cur_streak, last_day, earliest_day, today);
-        unlock_now = already_hyper.is_none() && new_streak >= HYPER_FRIEND_DAYS;
+    let mut unlock_hyper = false;
+    let mut unlock_lucky = false;
+    if !reciprocated_ids.is_empty() {
+        let (next_days, advanced_today) = advance_friendship_days(cur_days, last_day, today);
+        let next_flames = advance_flame_days(stored_flames, last_day, today);
+        unlock_hyper = already_hyper.is_none() && next_days >= HYPER_FRIEND_DAYS;
+        unlock_lucky = already_hyper.is_some()
+            && advanced_today
+            && already_lucky.is_none()
+            && should_trigger_lucky(state.lucky_chance_bps);
 
         sqlx::query(
             "UPDATE friendships
              SET streak_days = $1,
-                 last_exchange_utc_day = $2,
-                 hyper_unlocked_at = CASE WHEN $3 THEN NOW() ELSE hyper_unlocked_at END
-             WHERE user_a_id = $4 AND user_b_id = $5",
+                 flame_days = $2,
+                 last_exchange_utc_day = $3,
+                 hyper_unlocked_at = CASE WHEN $4 THEN NOW() ELSE hyper_unlocked_at END,
+                 lucky_unlocked_at = CASE WHEN $5 THEN NOW() ELSE lucky_unlocked_at END
+             WHERE user_a_id = $6 AND user_b_id = $7",
         )
-        .bind(new_streak)
+        .bind(next_days)
+        .bind(next_flames)
         .bind(today)
-        .bind(unlock_now)
+        .bind(unlock_hyper)
+        .bind(unlock_lucky)
         .bind(a)
         .bind(b)
         .execute(&mut *tx)
         .await?;
 
-        if unlock_now {
+        if unlock_hyper {
             insert_hyper_rewards(&mut tx, a, b).await?;
         }
-        cur_streak = new_streak;
+        if unlock_lucky {
+            insert_lucky_rewards(&mut tx, a, b).await?;
+        }
+        cur_days = next_days;
+        cur_flames = next_flames;
     }
 
-    // Bump state_version for both users (sender's gifts_sent_today changed; recipient has a new gift)
     bump_state_versions(&mut tx, &[a, b], Some(auth.user_id)).await?;
 
     tx.commit().await?;
@@ -620,8 +806,12 @@ pub async fn send_gift(
         Json(SendGiftRes {
             gifts_sent_today: sent_today + 1,
             daily_gift_send_cap: DAILY_GIFT_SEND_CAP,
-            streak_days: cur_streak,
-            hyper_unlocked: unlock_now,
+            streak_days: cur_days,
+            friendship_days: cur_days,
+            friendship_tier: friendship_tier(cur_days),
+            flame_days: cur_flames,
+            hyper_unlocked: unlock_hyper,
+            lucky_unlocked: unlock_lucky,
         }),
     ))
 }
@@ -632,8 +822,12 @@ pub struct ClaimedGift {
     pub sender_id: Uuid,
     pub reward: Value,
     pub new_streak: i32,
+    pub friendship_days: i32,
+    pub friendship_tier: &'static str,
+    pub flame_days: i32,
     pub streak_broken: bool,
     pub hyper_unlocked: bool,
+    pub lucky_unlocked: bool,
 }
 
 #[derive(Serialize)]
@@ -647,7 +841,6 @@ pub async fn claim_all_gifts(
 ) -> Result<Json<ClaimAllRes>, AppError> {
     let now = Utc::now();
     let today = now.date_naive();
-    let cutoff = now - Duration::hours(GIFT_STREAK_WINDOW_HOURS);
     let mut tx = state.db.begin().await?;
 
     // Snapshot distinct senders of pending gifts, then lock all involved users in sorted order
@@ -670,7 +863,7 @@ pub async fn claim_all_gifts(
 
     // Unlimited claims: claim every pending gift from the locked senders in chronological order
     let pending = sqlx::query(
-        "SELECT gift_id, sender_id, utc_day, reward_payload, created_at, reciprocated_at, streak_broken_processed
+        "SELECT gift_id, sender_id, reward_payload
          FROM daily_gifts
          WHERE recipient_id = $1
            AND claimed_at IS NULL
@@ -689,11 +882,7 @@ pub async fn claim_all_gifts(
     for row in pending {
         let gift_id: Uuid = row.get("gift_id");
         let sender_id: Uuid = row.get("sender_id");
-        let gift_utc_day: NaiveDate = row.get("utc_day");
         let reward: Value = row.get("reward_payload");
-        let created_at: DateTime<Utc> = row.get("created_at");
-        let reciprocated_at: Option<DateTime<Utc>> = row.get("reciprocated_at");
-        let already_penalized: bool = row.get("streak_broken_processed");
 
         affected_users.insert(auth.user_id);
 
@@ -705,7 +894,7 @@ pub async fn claim_all_gifts(
 
         let (a, b) = canonical_pair(auth.user_id, sender_id);
         let Some(f_row) = sqlx::query(
-            "SELECT streak_days, last_exchange_utc_day, hyper_unlocked_at
+            "SELECT streak_days, flame_days, last_exchange_utc_day, hyper_unlocked_at, lucky_unlocked_at
              FROM friendships
              WHERE user_a_id = $1 AND user_b_id = $2
              FOR UPDATE",
@@ -721,93 +910,68 @@ pub async fn claim_all_gifts(
                 sender_id,
                 reward,
                 new_streak: 0,
+                friendship_days: 0,
+                friendship_tier: "none",
+                flame_days: 0,
                 streak_broken: false,
                 hyper_unlocked: false,
+                lucky_unlocked: false,
             });
             continue;
         };
 
-        let mut cur_streak: i32 = f_row.get("streak_days");
-        let mut last_day: Option<NaiveDate> = f_row.get("last_exchange_utc_day");
+        let cur_days: i32 = f_row.get("streak_days");
+        let stored_flames: i32 = f_row.get("flame_days");
+        let last_day: Option<NaiveDate> = f_row.get("last_exchange_utc_day");
         let already_hyper: Option<DateTime<Utc>> = f_row.get("hyper_unlocked_at");
+        let already_lucky: Option<DateTime<Utc>> = f_row.get("lucky_unlocked_at");
 
-        // Check if any OTHER unprocessed gift between this pair already expired >24h ago
-        let mut streak_broken = false;
-        if mark_expired_unreciprocated_gifts(&mut tx, a, b, cutoff, Some(gift_id)).await? {
-            cur_streak = 0;
-            last_day = None;
-            streak_broken = true;
-            sqlx::query(
-                "UPDATE friendships
-                 SET streak_days = 0, last_exchange_utc_day = NULL
-                 WHERE user_a_id = $1 AND user_b_id = $2",
-            )
-            .bind(a)
-            .bind(b)
-            .execute(&mut *tx)
-            .await?;
-            affected_users.insert(sender_id);
+        let (next_days, advanced_today) = advance_friendship_days(cur_days, last_day, today);
+        let next_flames = advance_flame_days(stored_flames, last_day, today);
+        let unlock_hyper = already_hyper.is_none() && next_days >= HYPER_FRIEND_DAYS;
+        let unlock_lucky = already_hyper.is_some()
+            && advanced_today
+            && already_lucky.is_none()
+            && should_trigger_lucky(state.lucky_chance_bps);
+
+        sqlx::query(
+            "UPDATE friendships
+             SET streak_days = $1,
+                 flame_days = $2,
+                 last_exchange_utc_day = $3,
+                 hyper_unlocked_at = CASE WHEN $4 THEN NOW() ELSE hyper_unlocked_at END,
+                 lucky_unlocked_at = CASE WHEN $5 THEN NOW() ELSE lucky_unlocked_at END
+             WHERE user_a_id = $6 AND user_b_id = $7",
+        )
+        .bind(next_days)
+        .bind(next_flames)
+        .bind(today)
+        .bind(unlock_hyper)
+        .bind(unlock_lucky)
+        .bind(a)
+        .bind(b)
+        .execute(&mut *tx)
+        .await?;
+
+        if unlock_hyper {
+            insert_hyper_rewards(&mut tx, a, b).await?;
         }
-
-        let within_24h = created_at >= cutoff;
-        let was_reciprocated = reciprocated_at.is_some();
-
-        let (new_streak, unlock_now) = if within_24h {
-            let next = next_streak(cur_streak, last_day, gift_utc_day, today);
-            let unlock = already_hyper.is_none() && next >= HYPER_FRIEND_DAYS;
-
-            sqlx::query(
-                "UPDATE friendships
-                 SET streak_days = $1,
-                     last_exchange_utc_day = $2,
-                     hyper_unlocked_at = CASE WHEN $3 THEN NOW() ELSE hyper_unlocked_at END
-                 WHERE user_a_id = $4 AND user_b_id = $5",
-            )
-            .bind(next)
-            .bind(today)
-            .bind(unlock)
-            .bind(a)
-            .bind(b)
-            .execute(&mut *tx)
-            .await?;
-
-            if unlock {
-                insert_hyper_rewards(&mut tx, a, b).await?;
-            }
-            affected_users.insert(sender_id);
-            (next, unlock)
-        } else if !was_reciprocated && !already_penalized {
-            // Gift was not opened within 24h AND no gift was sent back within 24h -> lose streak
-            sqlx::query("UPDATE daily_gifts SET streak_broken_processed = TRUE WHERE gift_id = $1")
-                .bind(gift_id)
-                .execute(&mut *tx)
-                .await?;
-
-            sqlx::query(
-                "UPDATE friendships
-                 SET streak_days = 0, last_exchange_utc_day = NULL
-                 WHERE user_a_id = $1 AND user_b_id = $2",
-            )
-            .bind(a)
-            .bind(b)
-            .execute(&mut *tx)
-            .await?;
-
-            streak_broken = true;
-            affected_users.insert(sender_id);
-            (0, false)
-        } else {
-            // Either saved by a return gift within 24h, or already penalized earlier
-            (cur_streak, false)
-        };
+        if unlock_lucky {
+            insert_lucky_rewards(&mut tx, a, b).await?;
+        }
+        affected_users.insert(sender_id);
 
         claimed.push(ClaimedGift {
             gift_id,
             sender_id,
             reward,
-            new_streak,
-            streak_broken,
-            hyper_unlocked: unlock_now,
+            new_streak: next_days,
+            friendship_days: next_days,
+            friendship_tier: friendship_tier(next_days),
+            flame_days: next_flames,
+            streak_broken: false,
+            hyper_unlocked: unlock_hyper,
+            lucky_unlocked: unlock_lucky,
         });
     }
 
@@ -851,6 +1015,103 @@ pub async fn claim_hyper_rewards(
 
     tx.commit().await?;
     Ok(Json(ClaimHyperRes { rewards }))
+}
+
+#[derive(Serialize)]
+pub struct ClaimedLuckyReward {
+    pub reward_id: Uuid,
+    pub partner_id: Uuid,
+    pub reward: Value,
+}
+
+#[derive(Serialize)]
+pub struct ClaimLuckyRes {
+    pub rewards: Vec<ClaimedLuckyReward>,
+}
+
+pub async fn claim_lucky_rewards(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<ClaimLuckyRes>, AppError> {
+    let mut tx = state.db.begin().await?;
+
+    let partner_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT partner_id
+         FROM lucky_friend_rewards
+         WHERE recipient_id = $1 AND claimed_at IS NULL",
+    )
+    .bind(auth.user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if partner_ids.is_empty() {
+        return Ok(Json(ClaimLuckyRes { rewards: vec![] }));
+    }
+
+    let mut lock_ids = partner_ids;
+    lock_ids.push(auth.user_id);
+    lock_users_sorted(&mut tx, &lock_ids).await?;
+
+    let rows = sqlx::query(
+        "UPDATE lucky_friend_rewards
+         SET claimed_at = NOW()
+         WHERE recipient_id = $1 AND claimed_at IS NULL
+         RETURNING reward_id, user_a_id, user_b_id, partner_id, reward_payload",
+    )
+    .bind(auth.user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut rewards = Vec::with_capacity(rows.len());
+    let mut pairs_to_check: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+    let mut affected_users: BTreeSet<Uuid> = BTreeSet::new();
+
+    for r in rows {
+        let a: Uuid = r.get("user_a_id");
+        let b: Uuid = r.get("user_b_id");
+        let partner_id: Uuid = r.get("partner_id");
+        pairs_to_check.insert((a, b));
+        affected_users.insert(auth.user_id);
+        affected_users.insert(partner_id);
+        rewards.push(ClaimedLuckyReward {
+            reward_id: r.get("reward_id"),
+            partner_id,
+            reward: r.get("reward_payload"),
+        });
+    }
+
+    // Clear lucky_unlocked_at on a friendship once both friends have claimed so the pair
+    // becomes eligible to roll Lucky Friends again on a future day.
+    for (a, b) in pairs_to_check {
+        let remaining_unclaimed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lucky_friend_rewards
+             WHERE user_a_id = $1 AND user_b_id = $2 AND claimed_at IS NULL",
+        )
+        .bind(a)
+        .bind(b)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if remaining_unclaimed == 0 {
+            sqlx::query(
+                "UPDATE friendships
+                 SET lucky_unlocked_at = NULL
+                 WHERE user_a_id = $1 AND user_b_id = $2",
+            )
+            .bind(a)
+            .bind(b)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    if !affected_users.is_empty() {
+        let ids: Vec<Uuid> = affected_users.into_iter().collect();
+        bump_state_versions(&mut tx, &ids, Some(auth.user_id)).await?;
+    }
+
+    tx.commit().await?;
+    Ok(Json(ClaimLuckyRes { rewards }))
 }
 
 // --- Transaction helpers ---
@@ -898,39 +1159,12 @@ async fn bump_state_versions(
     Ok(())
 }
 
-async fn mark_expired_unreciprocated_gifts(
-    tx: &mut Transaction<'_, Postgres>,
-    a: Uuid,
-    b: Uuid,
-    cutoff: DateTime<Utc>,
-    exclude_gift_id: Option<Uuid>,
-) -> Result<bool, sqlx::Error> {
-    let res = sqlx::query(
-        "UPDATE daily_gifts
-         SET streak_broken_processed = TRUE
-         WHERE ((sender_id = $1 AND recipient_id = $2)
-             OR (sender_id = $2 AND recipient_id = $1))
-           AND claimed_at IS NULL
-           AND reciprocated_at IS NULL
-           AND streak_broken_processed = FALSE
-           AND created_at < $3
-           AND ($4::uuid IS NULL OR gift_id <> $4)",
-    )
-    .bind(a)
-    .bind(b)
-    .bind(cutoff)
-    .bind(exclude_gift_id)
-    .execute(&mut **tx)
-    .await?;
-    Ok(res.rows_affected() > 0)
-}
-
 async fn insert_hyper_rewards(
     tx: &mut Transaction<'_, Postgres>,
     a: Uuid,
     b: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let reward_stub = json!({});
+    let payload = hyper_friend_reward_payload();
     for recipient in [a, b] {
         sqlx::query(
             "INSERT INTO hyper_friend_rewards (user_a_id, user_b_id, recipient_id, reward_payload)
@@ -940,7 +1174,31 @@ async fn insert_hyper_rewards(
         .bind(a)
         .bind(b)
         .bind(recipient)
-        .bind(&reward_stub)
+        .bind(&payload)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn insert_lucky_rewards(
+    tx: &mut Transaction<'_, Postgres>,
+    a: Uuid,
+    b: Uuid,
+) -> Result<(), sqlx::Error> {
+    let payload = lucky_friend_reward_payload();
+    for (recipient, partner) in [(a, b), (b, a)] {
+        sqlx::query(
+            "INSERT INTO lucky_friend_rewards
+                 (reward_id, user_a_id, user_b_id, recipient_id, partner_id, reward_payload)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(a)
+        .bind(b)
+        .bind(recipient)
+        .bind(partner)
+        .bind(&payload)
         .execute(&mut **tx)
         .await?;
     }

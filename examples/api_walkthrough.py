@@ -190,8 +190,20 @@ def main() -> int:
     assert st == 200, f"claim_all_gifts failed: {st} {claimed}"
     print(f"[Bob]   POST /v1/gifts/claim -> {st}\n{pp(claimed)}")
 
-    # 5. Fetch updated state & check hyper rewards
-    print("\n=== 5. Check Updated State & Hyper Rewards ===")
+    # 5. Update profile (trainer sprite & buddy Pokemon), fetch updated state & check hyper/lucky rewards
+    print("\n=== 5. Update Profile, Check State & Hyper/Lucky Rewards ===")
+    st, _, prof = api_request(
+        "PATCH",
+        "/v1/profile",
+        token=alice_tok,
+        payload={
+            "trainer_sprite": "red-gen3",
+            "buddy_pokemon": {"species_id": 197, "name": "Umbreon", "shiny": True, "level": 64},
+        },
+    )
+    assert st == 200, f"update_profile failed: {st} {prof}"
+    print(f"[Alice] PATCH /v1/profile -> {st}\n{pp(prof)}")
+
     st, alice_hdrs, alice_state = api_request("GET", "/v1/social/state", token=alice_tok)
     assert st == 200
     print(
@@ -202,6 +214,10 @@ def main() -> int:
     st, _, hyper = api_request("POST", "/v1/hyper/claim", token=alice_tok)
     assert st == 200
     print(f"[Alice] POST /v1/hyper/claim -> {st} {json.dumps(hyper)}")
+
+    st, _, lucky = api_request("POST", "/v1/lucky/claim", token=alice_tok)
+    assert st == 200
+    print(f"[Alice] POST /v1/lucky/claim -> {st} {json.dumps(lucky)}")
 
     # 6. Unfriend
     print(f"\n=== 6. Remove Friend (DELETE /v1/friends/{bob_id}) ===")

@@ -11,7 +11,7 @@ use std::time::Duration;
 use axum::{
     http::StatusCode,
     middleware,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use sqlx::PgPool;
@@ -24,6 +24,7 @@ pub struct AppState {
     pub db: PgPool,
     pub token_pepper: String,
     pub user_rate_limiter: RateLimiter,
+    pub profile_rate_limiter: RateLimiter,
     pub ip_rate_limiter: RateLimiter,
     pub register_ip_rate_limiter: RateLimiter,
     /// Optional header set by a trusted reverse proxy/tunnel (e.g. "CF-Connecting-IP" or "X-Real-IP").
@@ -33,6 +34,8 @@ pub struct AppState {
     pub pow_store: PowStore,
     /// Optional shared value required in `X-Ankimon-Client` header; mismatch returns bare 404.
     pub required_client_header: Option<String>,
+    /// Basis points (0..=10_000) for Lucky-Friend trigger on first daily exchange between Hyper Friends.
+    pub lucky_chance_bps: u16,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -46,6 +49,7 @@ pub fn build_router(state: AppState) -> Router {
     let v1_routes = Router::new()
         .merge(register_route)
         .route("/v1/auth/challenge", get(routes::get_pow_challenge))
+        .route("/v1/profile", patch(routes::update_profile))
         .route("/v1/social/state", get(routes::get_social_state))
         .route("/v1/friends/invite", post(routes::create_invite))
         .route("/v1/friends/redeem", post(routes::redeem_invite))
@@ -53,6 +57,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/gifts/send", post(routes::send_gift))
         .route("/v1/gifts/claim", post(routes::claim_all_gifts))
         .route("/v1/hyper/claim", post(routes::claim_hyper_rewards))
+        .route("/v1/lucky/claim", post(routes::claim_lucky_rewards))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit::global_ip_rate_limit,

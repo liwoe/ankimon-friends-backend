@@ -26,7 +26,7 @@ impl RateLimiter {
             inner: Arc::new(Mutex::new(HashMap::new())),
             max_requests,
             window,
-            max_entries,
+            max_entries: max_entries.max(1),
         }
     }
 

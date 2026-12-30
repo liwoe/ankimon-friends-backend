@@ -48,3 +48,18 @@ jobs:
           trap 'docker compose down -v' EXIT
           docker compose up -d --build --wait
           python3 examples/api_walkthrough.py
+
+  deploy:
+    name: Deploy to Production
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: self-hosted
+    steps:
+      - name: Pull, build, and swap API container
+        run: |
+          cd /path/to/ankimon-friends-backend
+          git fetch origin main
+          git reset --hard origin/main
+          docker compose -f docker-compose.prod.yml build api
+          docker compose -f docker-compose.prod.yml up -d --no-deps api
+          docker image prune -f

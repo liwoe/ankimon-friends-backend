@@ -57,7 +57,7 @@ jobs:
     steps:
       - name: Pull, build, and swap API container
         run: |
-          cd /path/to/ankimon-friends-backend
+          cd ~/ankimon-friends-backend
           git fetch origin main
           git reset --hard origin/main
           docker compose -f docker-compose.prod.yml build api
